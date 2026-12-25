@@ -44,6 +44,9 @@ export default function DepositPage() {
   const [status, setStatus] = useState<string | null>(null);
   const [done, setDone] = useState<{ balance?: number; bonus?: number } | null>(null);
   const [settings, setSettings] = useState<Record<string, string>>({});
+  // A deposit waiting on the SMS code a first-time number is sent.
+  const [otpFor, setOtpFor] = useState<string | null>(null);
+  const [otp, setOtp] = useState("");
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const country = player ? getCountry(player.country_code) : getCountry("GH");
@@ -75,10 +78,79 @@ export default function DepositPage() {
 
   if (!player) return null;
 
+  /** Wait on a charge the player is approving on their handset. */
+  const watch = (reference: string) => {
+    if (pollRef.current) clearInterval(pollRef.current);
+    // The rail answers "prompt sent" without knowing whether the handset can
+    // receive one, so waiting forever is a real outcome: a wrong or dormant
+    // number leaves the player on a spinner with nothing to act on. Give up
+    // after two minutes and point them at the number, which is the thing they
+    // can actually change.
+    const deadline = Date.now() + 120_000;
+
+    pollRef.current = setInterval(async () => {
+      try {
+        const s = await fetch(`/api/deposits/status?reference=${reference}`);
+        const sj = await s.json();
+        if (sj.status === "confirmed") {
+          if (pollRef.current) clearInterval(pollRef.current);
+          setStatus(null);
+          setDone({ balance: sj.balance, bonus: sj.bonusPaid });
+          if (typeof sj.balance === "number") setBalance(sj.balance);
+          return;
+        }
+        if (sj.status === "failed") {
+          if (pollRef.current) clearInterval(pollRef.current);
+          setStatus(null);
+          setError("That payment did not go through. Check the number below and try again.");
+          return;
+        }
+        if (Date.now() > deadline) {
+          if (pollRef.current) clearInterval(pollRef.current);
+          setStatus(null);
+          setError(
+            `No prompt arrived on ${phone}. Check that number is the right mobile money number — tap Change above to use another — then try again. Nothing has been charged.`,
+          );
+          setSwitching("phone");
+        }
+      } catch {
+        /* keep polling */
+      }
+    }, 4000);
+  };
+
+  const submitOtp = async () => {
+    if (!otpFor) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/deposits/opustack/otp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId: player.id, reference: otpFor, otp }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setError(json.error ?? "Could not confirm the code");
+        return;
+      }
+      const reference = otpFor;
+      setOtpFor(null);
+      setOtp("");
+      setStatus("Code accepted. Check your phone and approve the payment prompt.");
+      watch(reference);
+    } catch {
+      setError("Network problem. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const startGateway = async () => {
     setBusy(true);
     setError(null);
     setStatus(null);
+    setOtpFor(null);
     try {
       const res = await fetch("/api/deposits/start", {
         method: "POST",
@@ -106,48 +178,17 @@ export default function DepositPage() {
         return;
       }
 
-      setStatus(
-        json.awaitingOtp
-          ? "Approve the prompt on your phone, then enter the OTP your network sends."
-          : "Check your phone and approve the payment prompt.",
-      );
+      // A number the rail has not charged before is sent an SMS code first.
+      // No prompt goes out until that code is typed in, so there is nothing
+      // to watch for yet.
+      if (json.awaitingOtp) {
+        setOtp("");
+        setOtpFor(json.reference);
+        return;
+      }
 
-      // The rail answers "prompt sent" without knowing whether the handset can
-      // receive one, so waiting forever is a real outcome: a wrong or dormant
-      // number leaves the player on a spinner with nothing to act on. Give up
-      // after two minutes and point them at the number, which is the thing they
-      // can actually change.
-      const deadline = Date.now() + 120_000;
-
-      pollRef.current = setInterval(async () => {
-        try {
-          const s = await fetch(`/api/deposits/status?reference=${json.reference}`);
-          const sj = await s.json();
-          if (sj.status === "confirmed") {
-            if (pollRef.current) clearInterval(pollRef.current);
-            setStatus(null);
-            setDone({ balance: sj.balance, bonus: sj.bonusPaid });
-            if (typeof sj.balance === "number") setBalance(sj.balance);
-            return;
-          }
-          if (sj.status === "failed") {
-            if (pollRef.current) clearInterval(pollRef.current);
-            setStatus(null);
-            setError("That payment did not go through. Check the number below and try again.");
-            return;
-          }
-          if (Date.now() > deadline) {
-            if (pollRef.current) clearInterval(pollRef.current);
-            setStatus(null);
-            setError(
-              `No prompt arrived on ${phone}. Check that number is the right mobile money number — tap Change above to use another — then try again. Nothing has been charged.`,
-            );
-            setSwitching("phone");
-          }
-        } catch {
-          /* keep polling */
-        }
-      }, 4000);
+      setStatus("Check your phone and approve the payment prompt.");
+      watch(json.reference);
     } catch {
       setError("Network problem. Try again.");
     } finally {
@@ -231,6 +272,7 @@ export default function DepositPage() {
                 setRail(t.key);
                 setError(null);
                 setStatus(null);
+                setOtpFor(null);
               }}
               className="relative py-3.5 text-[15px]"
               style={{
@@ -330,9 +372,42 @@ export default function DepositPage() {
                     : { background: "var(--surface)", color: "var(--text-muted)" }
                 }
               >
-                {busy ? "Starting…" : "Top Up Now"}
+                {busy && !otpFor ? "Starting…" : "Top Up Now"}
               </button>
             </div>
+
+            {otpFor && (
+              <div className="mx-4 mt-4 rounded-[4px] bg-[var(--bg-elevated)] p-4 ring-1 ring-[var(--accent)]">
+                <label htmlFor="otp" className="block text-[14px] font-bold text-[var(--text-bright)]">
+                  Enter the code sent to your phone
+                </label>
+                <p className="mt-1 text-[12px] text-[var(--text-muted)]">
+                  We sent an SMS code to {phone}. Type it here, then approve the prompt on your phone.
+                </p>
+                <input
+                  id="otp"
+                  value={otp}
+                  onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 8))}
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  autoFocus
+                  placeholder="Code"
+                  className="mt-3 w-full rounded bg-[var(--surface-2)] px-3 py-3 text-center text-[20px] font-bold tracking-[0.3em] outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                />
+                <button
+                  onClick={submitOtp}
+                  disabled={otp.length < 4 || busy}
+                  className="mt-3 w-full rounded-[4px] py-3 text-[15px] font-bold"
+                  style={
+                    otp.length >= 4 && !busy
+                      ? { background: "var(--accent)", color: "var(--accent-ink)" }
+                      : { background: "var(--surface)", color: "var(--text-muted)" }
+                  }
+                >
+                  {busy ? "Checking…" : "Confirm code"}
+                </button>
+              </div>
+            )}
           </>
         ) : (
           <form onSubmit={submitManual}>

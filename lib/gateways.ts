@@ -991,26 +991,41 @@ const alphapay: GatewayAdapter = {
 
 const OPUSTACK_BASE = "https://opustack-pay-production.up.railway.app";
 
+/** What OpusTack said was wrong, when it is fit to show a player. */
+function opustackMessage(json: Record<string, unknown> | null): string {
+  const said = typeof json?.message === "string" ? json.message : "";
+  return said.replace(/sk_(live|test)_\w+/g, "").trim().slice(0, 200);
+}
+
+/** Their three network codes, from the network the player picked. */
+function opustackNetwork(label: string | undefined, phone: string): "MTN" | "TELECEL" | "AT" {
+  const network = momoNetwork(label, phone);
+  return network === "AIRTELTIGO" ? "AT" : network;
+}
+
 /**
- * OpusTack Pay: Ghana mobile money on a hosted checkout.
+ * OpusTack Pay: Ghana mobile money, charged straight from our own deposit
+ * screen with no checkout page of theirs in between.
  *
- * Initialize opens a checkout the player is redirected to, where they pick the
- * network and approve the prompt. Three things in their API shape this:
+ * /v1/charge sends the prompt to the handset. Four things in their API shape
+ * this:
  *
  *   - Amounts are whole pesewas, in and out. GHS 200 goes out as 20000 and a
  *     verify answers 20000, so both directions are converted here.
  *   - They take our own reference and answer to it, so nothing of theirs has
  *     to be remembered to ask after a charge later.
- *   - The customer comes back to callback_url with ?reference= added, so the
- *     return goes to /api/deposits/opustack rather than a URL that already
- *     carries a query string of its own.
+ *   - A number they have not seen before gets an SMS code first
+ *     (`next_action` of `submit_otp`). The player types it on our screen and
+ *     it is passed on by opustackSubmitOtp; only then is the prompt sent.
+ *   - callback_url is still sent. Nobody is redirected on this path, but it
+ *     keeps the browser return working for a charge finished another way.
  *
  * sk_test_ and sk_live_ keys share one host. The key decides the mode.
  */
 const opustack: GatewayAdapter = {
   id: "opustack",
   label: "Mobile Money",
-  async start({ reference, amount, currency, email, redirectUrl }) {
+  async start({ reference, amount, currency, email, phone, network, redirectUrl }) {
     const key = env("OPUSTACK_SECRET_KEY");
     if (!key) return { ok: false, error: "Mobile money is not available right now" };
 
@@ -1022,7 +1037,7 @@ const opustack: GatewayAdapter = {
     }
 
     try {
-      const res = await fetch(`${OPUSTACK_BASE}/v1/transactions/initialize`, {
+      const res = await fetch(`${OPUSTACK_BASE}/v1/charge`, {
         method: "POST",
         headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1031,6 +1046,8 @@ const opustack: GatewayAdapter = {
           amount: Math.round(amount * 100),
           currency: currency.toUpperCase(),
           reference,
+          phone: localGhanaNumber(phone),
+          network: opustackNetwork(network, phone),
           callback_url: `${origin}/api/deposits/opustack`,
           metadata: { reference },
         }),
@@ -1040,29 +1057,32 @@ const opustack: GatewayAdapter = {
 
       const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       const data = (json?.data ?? {}) as Record<string, unknown>;
-      const checkout = typeof data.authorization_url === "string" ? data.authorization_url : "";
 
-      if (!res.ok || json?.status !== true || !/^https:\/\//.test(checkout)) {
-        console.error("[opustack] start refused", { reference, status: res.status, message: json?.message });
+      if (!res.ok || json?.status !== true) {
+        const said = opustackMessage(json);
+        console.error("[opustack] start refused", { reference, status: res.status, message: said });
         // 401 is a bad key and 403 is live payments paused on the account:
         // both are the operator's to fix, not something the player did.
         if (res.status === 401 || res.status === 403) {
           return { ok: false, error: "Deposits are being set up. Please try again shortly." };
         }
+        // A 400 is about the number or the network, which the player can fix.
+        if (res.status === 400 && /phone|number|network/i.test(said)) {
+          return { ok: false, error: "Check your mobile money number and network, then try again." };
+        }
         return { ok: false, error: "Could not start your payment. Please try again." };
       }
 
+      const wantsOtp = String(data.next_action ?? "") === "submit_otp";
       return {
         ok: true,
-        redirectUrl: checkout,
-        metadata: {
-          opustack_access_code: typeof data.access_code === "string" ? data.access_code : undefined,
-          checkout_url: checkout,
-        },
+        awaitingPrompt: !wantsOtp,
+        awaitingOtp: wantsOtp,
+        metadata: { opustack_next_action: wantsOtp ? "submit_otp" : "approve_prompt" },
       };
     } catch (err) {
       console.error("[opustack] start", reference, err);
-      return { ok: false, error: "Could not start checkout" };
+      return { ok: false, error: "Could not start your payment. Please try again." };
     }
   },
 
@@ -1108,6 +1128,51 @@ const opustack: GatewayAdapter = {
     }
   },
 };
+
+/**
+ * Pass on the SMS code a first-time number was sent. A good code makes
+ * OpusTack send the approval prompt; the charge is still pending after it.
+ */
+export async function opustackSubmitOtp(
+  reference: string,
+  otp: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const key = env("OPUSTACK_SECRET_KEY");
+  if (!key) return { ok: false, error: "Mobile money is not available right now" };
+
+  try {
+    const res = await fetch(`${OPUSTACK_BASE}/v1/charge/submit_otp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ reference, otp }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(25_000),
+    });
+    const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (res.ok && json?.status === true) {
+      // A wrong code is not an error to them: it answers 200 and simply asks
+      // for the code again. Only a changed next_action means it was taken.
+      const data = (json.data ?? {}) as Record<string, unknown>;
+      if (String(data.next_action ?? "") === "submit_otp") {
+        return { ok: false, error: "That code was not accepted. Check the SMS and try again." };
+      }
+      return { ok: true };
+    }
+
+    // The code itself is never logged.
+    console.error("[opustack] code refused", { reference, status: res.status, message: opustackMessage(json) });
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, error: "Deposits are being set up. Please try again shortly." };
+    }
+    if (res.status === 400) {
+      return { ok: false, error: "That code was not accepted. Check the SMS and try again." };
+    }
+    return { ok: false, error: "Could not confirm the code. Please try again." };
+  } catch (err) {
+    console.error("[opustack] code", reference, err);
+    return { ok: false, error: "Could not confirm the code. Please try again." };
+  }
+}
 
 // --------------------------------------------------------------- ShinobiPay
 
